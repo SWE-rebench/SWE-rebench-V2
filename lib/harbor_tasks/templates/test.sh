@@ -17,6 +17,7 @@ EXCLUDES=(.gitmodules '*.tar.gz' '*.tgz' '*.zip' '*.rej')
 for f in "${TEST_FILES[@]}"; do
   if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then git restore "$f" 2>/dev/null; else rm -f "$f"; fi
 done
+@@DROP_NEW_CONFTESTS@@
 cp /tests/test.patch /tmp/test.patch
 if ! apply_patch /tmp/test.patch > "$V/test_patch_apply.log" 2>&1; then
   echo "TEST_PATCH_APPLY_FAILED"
