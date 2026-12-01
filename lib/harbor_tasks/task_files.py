@@ -84,8 +84,13 @@ def _shell_template(name: str) -> str:
 
 
 def test_sh(row: dict) -> str:
+    drop_new_conftests = ""
+    if "pytest" in row["install_config"]["log_parser"]:
+        drop_new_conftests = (TEMPLATES / "drop_new_conftests.sh").read_text(encoding="utf-8")
+        drop_new_conftests = drop_new_conftests.replace("@@BASE_COMMIT@@", shlex.quote(row["base_commit"]))
     return (
-        _shell_template("test.sh").replace("@@WORKDIR@@", row["workdir"])
+        _shell_template("test.sh").replace("@@DROP_NEW_CONFTESTS@@\n", drop_new_conftests)
+        .replace("@@WORKDIR@@", row["workdir"])
         .replace("@@TEST_FILES@@", " ".join(shlex.quote(f) for f in row["test_files"]))
         .replace("@@TEST_ENV@@", "".join(f"export {e['name']}={e['value']}\n" for e in row.get("test_env") or []))
         .replace("@@TEST_CMD@@", row["install_config"]["test_cmd"])
