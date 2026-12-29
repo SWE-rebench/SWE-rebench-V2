@@ -29,6 +29,16 @@ def ansi_escape(text: str) -> str:
     )
 
 
+def _record_test_status(
+    results: ParsedTestLog, name: str, status: TestStatus
+) -> None:
+    """Record a test status while keeping FAILED/ERROR sticky over PASSED/SKIPPED."""
+    if status in (TestStatus.FAILED, TestStatus.ERROR):
+        results[name] = status
+    elif results.get(name) not in (TestStatus.FAILED, TestStatus.ERROR):
+        results[name] = status
+
+
 def parse_log_maven(log: str) -> ParsedTestLog:
     """
     Parser for test logs generated with 'mvn test'.
@@ -63,9 +73,13 @@ def parse_log_maven(log: str) -> ParsedTestLog:
         if result_match:
             status = result_match.groups()[0]
             if status == "SUCCESS":
-                test_status_map[current_test_name] = TestStatus.PASSED
+                _record_test_status(
+                    test_status_map, current_test_name, TestStatus.PASSED
+                )
             elif status == "FAILURE":
-                test_status_map[current_test_name] = TestStatus.FAILED
+                _record_test_status(
+                    test_status_map, current_test_name, TestStatus.FAILED
+                )
 
     return test_status_map
 
@@ -99,7 +113,7 @@ def _record_mvn_gradle_test_status(
         return
     method, status_word = match.groups()
     status = TestStatus.PASSED if status_word == "PASSED" else TestStatus.FAILED
-    results[f"{current_gradle_class} {method}"] = status
+    _record_test_status(results, f"{current_gradle_class} {method}", status)
     if status is TestStatus.FAILED:
         results[current_gradle_class] = status
     else:
@@ -175,14 +189,28 @@ def parse_java_mvn(log: str) -> ParsedTestLog:
         r"Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),"
         r"\s*Skipped:\s*(\d+)"
     )
+    build_success_re = re.compile(
+        r"^(?:\[INFO\]\s+)?BUILD SUCCESS(?:FUL(?:\s+in\s+.*)?)?$"
+    )
+    build_failure_re = re.compile(
+        r"^(?:\[(?:INFO|ERROR)\]\s+)?BUILD FAIL(?:URE|ED)(?:\s+in\s+.*)?$"
+    )
 
     seen_running: set[str] = set()
     current_running: str | None = None
     current_gradle_class: str | None = None
+    has_build_success = False
+    has_build_failure = False
 
     for raw in log.splitlines():
         line = raw.strip()
         if not line:
+            continue
+        if build_success_re.match(line):
+            has_build_success = True
+            continue
+        if build_failure_re.match(line):
+            has_build_failure = True
             continue
         if rm := running_re.match(line):
             running_name = rm.group(1)
@@ -206,14 +234,25 @@ def parse_java_mvn(log: str) -> ParsedTestLog:
             current_running = None
 
     for test_name, status in parse_log_junit(log).items():
-        results.setdefault(test_name, status)
+        if status in (TestStatus.FAILED, TestStatus.ERROR):
+            results[test_name] = status
+        else:
+            results.setdefault(test_name, status)
 
     for test_name, status in parse_log_maven(log).items():
-        results.setdefault(test_name, status)
+        if status in (TestStatus.FAILED, TestStatus.ERROR):
+            results[test_name] = status
+        else:
+            results.setdefault(test_name, status)
 
     if not results and seen_running:
+        fallback_status = (
+            TestStatus.PASSED
+            if has_build_success and not has_build_failure
+            else (TestStatus.FAILED if has_build_failure else TestStatus.ERROR)
+        )
         for clazz in seen_running:
-            results.setdefault(clazz, TestStatus.PASSED)
+            results.setdefault(clazz, fallback_status)
 
     _promote_nested_class_parents(results)
     return results
@@ -263,7 +302,7 @@ def _parse_junit_testcases_from_text(log: str) -> ParsedTestLog:
         else:
             status = TestStatus.PASSED
 
-        results[full_name] = status
+        _record_test_status(results, full_name, status)
 
     return results
 
@@ -307,7 +346,7 @@ def parse_java_mvn_v2(log: str) -> ParsedTestLog:
                 status = TestStatus.SKIPPED
             else:
                 status = TestStatus.ERROR
-            results[m.group("name")] = status
+            _record_test_status(results, m.group("name"), status)
             continue
 
         if sm := summary_re.search(line):
@@ -334,9 +373,9 @@ def parse_log_ant(log: str) -> ParsedTestLog:
         if match:
             status, test_name = match.groups()
             if status == "PASS":
-                test_status_map[test_name] = TestStatus.PASSED
+                _record_test_status(test_status_map, test_name, TestStatus.PASSED)
             elif status in ["FAIL", "ERR"]:
-                test_status_map[test_name] = TestStatus.FAILED
+                _record_test_status(test_status_map, test_name, TestStatus.FAILED)
 
     return test_status_map
 
@@ -394,7 +433,7 @@ def _parse_cargo_tests(
                 test_name = test_name.rsplit("test ", 1)[1]
             outcome = _cargo_outcome(output)
             if outcome is not None:
-                test_status_map[test_name] = outcome
+                _record_test_status(test_status_map, test_name, outcome)
             else:
                 pending_test_names.append(test_name)
         start_index = test_marker_index + len("test ")
@@ -421,7 +460,7 @@ def parse_log_cargo(log: str) -> ParsedTestLog:
         pending_outcome = _pending_outcome(line)
         if pending_outcome is not None and pending_test_names:
             test_name = pending_test_names.pop()
-            test_status_map[test_name] = pending_outcome
+            _record_test_status(test_status_map, test_name, pending_outcome)
             continue
 
         if _parse_cargo_tests(line, test_status_map, pending_test_names):
@@ -431,9 +470,9 @@ def parse_log_cargo(log: str) -> ParsedTestLog:
         if match:
             outcome, test_name = match.groups()
             if outcome == "PASS":
-                test_status_map[test_name] = TestStatus.PASSED
+                _record_test_status(test_status_map, test_name, TestStatus.PASSED)
             elif outcome == "FAIL":
-                test_status_map[test_name] = TestStatus.FAILED
+                _record_test_status(test_status_map, test_name, TestStatus.FAILED)
 
     return test_status_map
 
@@ -454,23 +493,23 @@ def parse_log_cpp_v3(log: str) -> ParsedTestLog:
             name = m.group(1).strip()
             status_token = m.group(2).upper()
             if skipped_re.search(status_token) or skipped_re.search(line):
-                results[name] = TestStatus.SKIPPED
+                _record_test_status(results, name, TestStatus.SKIPPED)
             elif failed_re.search(status_token) or failed_re.search(line):
-                results[name] = TestStatus.FAILED
+                _record_test_status(results, name, TestStatus.FAILED)
             elif passed_token_re.search(status_token) or passed_token_re.search(line):
-                results[name] = TestStatus.PASSED
+                _record_test_status(results, name, TestStatus.PASSED)
             else:
-                results[name] = TestStatus.ERROR
+                _record_test_status(results, name, TestStatus.ERROR)
             continue
 
         if skipped_re.search(line):
-            results[line] = TestStatus.SKIPPED
+            _record_test_status(results, line, TestStatus.SKIPPED)
             continue
         if failed_re.search(line):
-            results[line] = TestStatus.FAILED
+            _record_test_status(results, line, TestStatus.FAILED)
             continue
         if passed_token_re.search(line):
-            results[line] = TestStatus.PASSED
+            _record_test_status(results, line, TestStatus.PASSED)
 
     return results
 
@@ -610,7 +649,7 @@ def parse_log_dart(log: str) -> ParsedTestLog:
         elif event_type == "testDone" and not event.get("hidden", False):
             status = _dart_done_status(event)
             if status is not None and test_id not in errored:
-                results[test_name] = status
+                _record_test_status(results, test_name, status)
 
     return results
 
@@ -642,7 +681,10 @@ def parse_log_dart_v3(log: str) -> ParsedTestLog:
                 results.setdefault(full_test_name, TestStatus.PASSED)
 
     for test_name, status in parse_log_dart(log).items():
-        results.setdefault(test_name, status)
+        if status in (TestStatus.FAILED, TestStatus.ERROR):
+            results[test_name] = status
+        else:
+            results.setdefault(test_name, status)
     return results
 
 
@@ -744,7 +786,7 @@ def parse_log_gotest(log: str) -> ParsedTestLog:
         match = GO_TEST_RE.match(stripped)
         if match:
             status, test_name, _duration = match.groups()
-            test_status_map[test_name] = GO_TEST_STATUSES[status]
+            _record_test_status(test_status_map, test_name, GO_TEST_STATUSES[status])
             continue
 
         if not stripped.startswith("{"):
@@ -757,7 +799,7 @@ def parse_log_gotest(log: str) -> ParsedTestLog:
         result = _parse_go_json_event(event)
         if result is not None:
             test_name, status = result
-            test_status_map[test_name] = status
+            _record_test_status(test_status_map, test_name, status)
 
     return test_status_map
 
@@ -782,10 +824,10 @@ def _record_gradle_custom_status(
     test_status_map: ParsedTestLog, test_name: str, status: str
 ) -> bool:
     if status == "PASSED":
-        test_status_map[test_name] = TestStatus.PASSED
+        _record_test_status(test_status_map, test_name, TestStatus.PASSED)
         return True
     if status == "FAILED":
-        test_status_map[test_name] = TestStatus.FAILED
+        _record_test_status(test_status_map, test_name, TestStatus.FAILED)
         return True
     return False
 
@@ -944,7 +986,7 @@ def parse_log_gradlew_v1(log: str) -> ParsedTestLog:
                 else:
                     status = TestStatus.PASSED
 
-                results[full_name] = status
+                _record_test_status(results, full_name, status)
 
         except ET.ParseError:
             # Skip malformed XML blocks
@@ -969,9 +1011,9 @@ def parse_log_jq(log: str) -> ParsedTestLog:
         if match:
             status, test_name = match.groups()
             if status == "PASS":
-                test_status_map[test_name] = TestStatus.PASSED
+                _record_test_status(test_status_map, test_name, TestStatus.PASSED)
             elif status == "FAIL":
-                test_status_map[test_name] = TestStatus.FAILED
+                _record_test_status(test_status_map, test_name, TestStatus.FAILED)
     return test_status_map
 
 
@@ -1306,7 +1348,7 @@ def parse_log_julia(log: str) -> ParsedTestLog:  # noqa: PLR0912, PLR0915
             columns_text = match.group(3)
 
             if (row_status := _julia_row_status(raw, columns)) is not None:
-                results[test_name] = row_status
+                _record_test_status(results, test_name, row_status)
                 continue
 
             # Parse columns in order: Pass, Fail, Error, Broken, Total, Time
@@ -1379,7 +1421,7 @@ def parse_log_julia(log: str) -> ParsedTestLog:  # noqa: PLR0912, PLR0915
                 elif fail_count > 0:
                     status = TestStatus.FAILED
 
-            results[test_name] = status
+            _record_test_status(results, test_name, status)
 
     return results
 
@@ -1651,11 +1693,11 @@ def parse_log_phpunit(log: str) -> ParsedTestLog:
             full_test_name = f"{suite} > {test_name}"
 
             if status == "✔":
-                test_status_map[full_test_name] = TestStatus.PASSED
+                _record_test_status(test_status_map, full_test_name, TestStatus.PASSED)
             elif status == "✘":
-                test_status_map[full_test_name] = TestStatus.FAILED
+                _record_test_status(test_status_map, full_test_name, TestStatus.FAILED)
             elif status == "↩":
-                test_status_map[full_test_name] = TestStatus.SKIPPED
+                _record_test_status(test_status_map, full_test_name, TestStatus.SKIPPED)
 
     return test_status_map
 
@@ -1727,7 +1769,7 @@ def _parse_appended_junit(log: str) -> ParsedTestLog | None:
             status = TestStatus.SKIPPED
         else:
             status = TestStatus.PASSED
-        parsed[node_id] = status
+        _record_test_status(parsed, node_id, status)
     return parsed or None
 
 
@@ -1750,7 +1792,7 @@ def parse_log_pytest(log: str) -> ParsedTestLog:
         if parsed is None:
             continue
         test_name, status = parsed
-        test_status_map[test_name] = status
+        _record_test_status(test_status_map, test_name, status)
     return test_status_map
 
 
@@ -1775,12 +1817,16 @@ def parse_log_pytest_v2(log: str) -> ParsedTestLog:
                 line = line.replace(" - ", " ")
             test_case = line.split()
             if len(test_case) >= 2 and test_case[0] in {x.value for x in TestStatus}:
-                test_status_map[test_case[1]] = TestStatus(test_case[0])
+                _record_test_status(
+                    test_status_map, test_case[1], TestStatus(test_case[0])
+                )
         # Support older pytest versions by checking if line ends with the test status
         elif any(line.endswith(x.value) for x in TestStatus):
             test_case = line.split()
             if len(test_case) >= 2 and test_case[1] in {x.value for x in TestStatus}:
-                test_status_map[test_case[0]] = TestStatus(test_case[1])
+                _record_test_status(
+                    test_status_map, test_case[0], TestStatus(test_case[1])
+                )
     return test_status_map
 
 
@@ -1799,10 +1845,14 @@ def parse_log_r(log: str) -> ParsedTestLog:
     for raw in log.splitlines():
         line = raw.strip()
         if m := passed_context_re.match(line):
-            results[strip_timing_suffix(m.group(1).strip())] = TestStatus.PASSED
+            _record_test_status(
+                results, strip_timing_suffix(m.group(1).strip()), TestStatus.PASSED
+            )
             continue
         if m := failed_context_re.match(line):
-            results[strip_timing_suffix(m.group(1).strip())] = TestStatus.FAILED
+            _record_test_status(
+                results, strip_timing_suffix(m.group(1).strip()), TestStatus.FAILED
+            )
 
     in_failed_section = False
     for raw in log.splitlines():
@@ -1847,10 +1897,10 @@ def parse_log_scala_v2(log: str) -> ParsedTestLog:
             results[m.group(1)] = TestStatus.FAILED
             continue
         if m := passed_color_re.match(line):
-            results[m.group(1)] = TestStatus.PASSED
+            _record_test_status(results, m.group(1), TestStatus.PASSED)
             continue
         if m := passed_re.match(clean_line):
-            results[m.group(1)] = TestStatus.PASSED
+            _record_test_status(results, m.group(1), TestStatus.PASSED)
 
     return results
 
@@ -1926,9 +1976,9 @@ def parse_log_swift(log: str) -> ParsedTestLog:
         for record in record_start_re.split(line):
             if m := test_result_re.fullmatch(record):
                 if m.group(2) == "passed":
-                    results[m.group(1)] = TestStatus.PASSED
+                    _record_test_status(results, m.group(1), TestStatus.PASSED)
                 else:
-                    results[m.group(1)] = TestStatus.FAILED
+                    _record_test_status(results, m.group(1), TestStatus.FAILED)
 
     return results
 
@@ -1966,14 +2016,14 @@ def parse_logs_r_junit(log: str) -> ParsedTestLog:
 
                 # Check for failure, error, or skipped elements
                 if testcase.find("failure") is not None:
-                    results[full_name] = TestStatus.FAILED
+                    _record_test_status(results, full_name, TestStatus.FAILED)
                 elif testcase.find("error") is not None:
-                    results[full_name] = TestStatus.ERROR
+                    _record_test_status(results, full_name, TestStatus.ERROR)
                 elif testcase.find("skipped") is not None:
-                    results[full_name] = TestStatus.SKIPPED
+                    _record_test_status(results, full_name, TestStatus.SKIPPED)
                 else:
                     # No failure/error/skipped element means the test passed
-                    results[full_name] = TestStatus.PASSED
+                    _record_test_status(results, full_name, TestStatus.PASSED)
 
     except ET.ParseError:
         # If XML parsing fails, return empty results
@@ -2028,20 +2078,15 @@ def parse_lue_nvim(log: str) -> ParsedTestLog:
 
 
 def _names_failed_on_any_line(test_log: str, parse_fn: TestParser) -> set[str]:
-    failed: set[str] = set()
-    for line in test_log.splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed_line = parse_fn(line)
-        except Exception:  # noqa: BLE001
-            continue
-        failed.update(
-            name
-            for name, status in parsed_line.items()
-            if status in (TestStatus.FAILED, TestStatus.ERROR)
-        )
-    return failed
+    try:
+        parsed = parse_fn(test_log)
+    except Exception:  # noqa: BLE001
+        return set()
+    return {
+        name
+        for name, status in parsed.items()
+        if status in (TestStatus.FAILED, TestStatus.ERROR)
+    }
 
 
 PLACEHOLDER_TEST_NAMES = {"---NO TEST NAME FOUND YET---", "ok"}
